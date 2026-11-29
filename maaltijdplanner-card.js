@@ -12,9 +12,11 @@
  * recipe_entity: todo.recepten        # eigen receptendatabase (optioneel)
  * ai_entity: ai_task.google_ai_task   # AI voor onbekende gerechten (optioneel)
  * ai_fallback_entity: ai_task.xxx     # tweede AI-taak (ander model) als reserve (optioneel)
+ * avoid_entity: input_text.maaltijd_liever_niet   # komma-gescheiden (standaard, optioneel)
+ * wishes_entity: input_text.maaltijd_wensen       # vrije tekst (standaard, optioneel)
  */
 
-const MP_VERSION = "2.5.2";
+const MP_VERSION = "2.6.0";
 
 /* ---------- Afdelingen (volgorde ± Colruyt) ---------- */
 const CATS = [
@@ -433,9 +435,45 @@ class MaaltijdplannerCard extends HTMLElement {
     this._render();
   }
 
+  _avoidEnt() { const e = this._config.avoid_entity || "input_text.maaltijd_liever_niet"; return this._hass && this._hass.states[e] ? e : null; }
+  _wishEnt() { const e = this._config.wishes_entity || "input_text.maaltijd_wensen"; return this._hass && this._hass.states[e] ? e : null; }
+
+  // voorkeuren uit de input_text-helpers lezen
+  _readPrefEntities() {
+    let changed = false;
+    const a = this._avoidEnt(), w = this._wishEnt();
+    if (a) {
+      const st = this._hass.states[a].state;
+      const v = ["unknown", "unavailable"].includes(st) ? [] : st.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+      if (v.join(",") !== this._prefs.avoid.join(",")) { this._prefs.avoid = v; changed = true; }
+    }
+    if (w) {
+      const st = this._hass.states[w].state;
+      const v = ["unknown", "unavailable"].includes(st) ? "" : st.trim();
+      if (v !== this._prefs.wensen) { this._prefs.wensen = v; changed = true; }
+    }
+    return changed;
+  }
+
+  async _setPref(kind, value) {
+    const ent = kind === "avoid" ? this._avoidEnt() : this._wishEnt();
+    if (kind === "avoid") this._prefs.avoid = value.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+    else this._prefs.wensen = value.trim();
+    if (ent) {
+      const val = kind === "avoid" ? this._prefs.avoid.join(", ") : this._prefs.wensen;
+      const max = Number(this._hass.states[ent].attributes.max) || 100;
+      if (val.length > max) { this._msg = `Te lang: maximaal ${max} tekens. Verhoog "Maximale lengte" van ${ent} naar 255.`; return this._render(); }
+      try { await this._hass.callService("input_text", "set_value", { value: val }, { entity_id: ent }); }
+      catch (e) { this._msg = "Bewaren mislukt: " + (e.message || e); }
+      return this._render();
+    }
+    return this._savePrefs();
+  }
+
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
+    if (this._readPrefEntities() && !first && !(this.shadowRoot.activeElement && this.shadowRoot.activeElement.closest && this.shadowRoot.activeElement.closest(".prefs"))) this._render();
     const re = this._config.recipe_entity && hass.states[this._config.recipe_entity];
     const rstamp = re ? re.last_updated : null;
     if (re && rstamp !== this._recipesStamp && !this._savingRecipe) {
@@ -475,7 +513,7 @@ class MaaltijdplannerCard extends HTMLElement {
       setCustomRecipes(items.map(recipeFromItem));
       const pi = items.find((x) => x.summary === PREFS_TITLE);
       this._prefsUid = pi ? pi.uid : null;
-      if (pi) { try { const j = JSON.parse(pi.description || "{}"); this._prefs = { avoid: j.avoid || [], wensen: j.wensen || "" }; } catch (e) {} }
+      if (pi) { try { const j = JSON.parse(pi.description || "{}"); if (!this._avoidEnt()) this._prefs.avoid = j.avoid || []; if (!this._wishEnt()) this._prefs.wensen = j.wensen || ""; } catch (e) {} }
     } catch (e) { /* lijst niet beschikbaar */ }
     this._recipesLoaded = true;
     this._render();
@@ -932,7 +970,10 @@ Regels:
           .row .warn { grid-area: warn; }
         }
         .warn { grid-column: 2 / -1; font-size:.78em; color:var(--warning-color,#ffa600); margin-top:-2px; }
-        .prefs { border:1px solid var(--divider-color,#ddd); border-radius:12px; padding:10px 12px; margin-bottom:12px; display:flex; flex-direction:column; gap:6px; }
+        .prefs { border:1px solid var(--divider-color,#ddd); border-radius:12px; padding:8px 12px; margin-bottom:12px; display:flex; flex-direction:column; gap:6px; }
+        .pf { display:grid; grid-template-columns: 92px 1fr; align-items:center; gap:8px; }
+        .pf input { padding:6px 8px; border-radius:8px; border:1px solid var(--divider-color,#ccc); background:var(--card-background-color,#fff); color:var(--primary-text-color,#212121); font:inherit; font-size:.9em; min-width:0; }
+        .prefs .small { margin:0; }
         .prefs label { font-size:.88em; font-weight:500; }
         .prefs label small, .small { font-weight:400; color:var(--secondary-text-color); font-size:.85em; }
         .chips { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
@@ -975,12 +1016,9 @@ Regels:
             <div class="nav"><button id="prefs" class="${this._showPrefs ? "act" : ""}" aria-label="Voorkeuren" title="Voorkeuren">⚙</button><button id="prev" aria-label="Vorige week">‹</button><span>${this._weekLabel()}</span><button id="next" aria-label="Volgende week">›</button></div>
           </div>
           ${this._showPrefs ? `<div class="prefs">
-            <label>Liever niet <small>(ingrediënten die zelden voorgesteld worden en die de AI vermijdt)</small></label>
-            <div class="chips">${this._prefs.avoid.map((a, k) => `<span class="chip">${esc(a)}<button data-k="${k}" class="rm" aria-label="Verwijder">×</button></span>`).join("")}<input id="avoidIn" placeholder="bv. prei, Enter om toe te voegen"></div>
-            <label>Wensen voor nieuwe recepten <small>(gaat mee naar de AI)</small></label>
-            <textarea id="wensen" rows="2" placeholder="bv. niet te pikant, veel groenten, op weekdagen snel klaar">${esc(this._prefs.wensen)}</textarea>
-            <p class="muted small">Geef na het eten sterren aan een gerecht: hoe beter de score, hoe vaker het voorgesteld wordt. Nieuwe recepten komen er af en toe tussen.</p>
-            <p class="muted small">Maaltijdplanner v${MP_VERSION}</p>
+            <div class="pf"><label for="avoidIn">Liever niet</label><input id="avoidIn" value="${esc(this._prefs.avoid.join(", "))}" placeholder="bv. prei, selder"></div>
+            <div class="pf"><label for="wensen">Wensen</label><input id="wensen" value="${esc(this._prefs.wensen)}" placeholder="bv. niet te pikant, op weekdagen snel klaar"></div>
+            <p class="muted small">${this._avoidEnt() ? `Bewaard in ${this._avoidEnt()}${this._wishEnt() ? " en " + this._wishEnt() : ""}` : "Bewaard in je receptenlijst"} · sterren na het eten sturen de suggesties · v${MP_VERSION}</p>
           </div>` : ""}
           ${datalist}
           ${this._loaded ? rows : `<p class="muted">${this._msg || "Laden…"}</p>`}
@@ -996,18 +1034,12 @@ Regels:
     const $ = (s) => this.shadowRoot.querySelector(s);
     $("#prev").onclick = () => this._shiftWeek(-1);
     $("#prefs").onclick = () => { this._showPrefs = !this._showPrefs; this._render(); };
-    const ai = $("#avoidIn");
-    if (ai) ai.onkeydown = (e) => {
-      if (e.key !== "Enter" && e.key !== ",") return;
-      e.preventDefault();
-      const vals = ai.value.split(",").map((x) => x.trim().toLowerCase()).filter((x) => x && !this._prefs.avoid.includes(x));
-      if (!vals.length) return;
-      this._prefs.avoid = this._prefs.avoid.concat(vals);
-      this._savePrefs().then(() => { const n = this.shadowRoot.querySelector("#avoidIn"); if (n) n.focus(); });
-    };
-    this.shadowRoot.querySelectorAll(".chip .rm").forEach((b) => { b.onclick = () => { this._prefs.avoid.splice(Number(b.dataset.k), 1); this._savePrefs(); }; });
-    const wt = $("#wensen");
-    if (wt) wt.onchange = () => { this._prefs.wensen = wt.value.trim(); this._savePrefs(); };
+    const ai = $("#avoidIn"), wt = $("#wensen");
+    for (const [el, kind] of [[ai, "avoid"], [wt, "wensen"]]) {
+      if (!el) continue;
+      el.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); el.blur(); } };
+      el.onchange = () => this._setPref(kind, el.value);
+    }
     this.shadowRoot.querySelectorAll("button.st").forEach((b) => { b.onclick = () => this._rate(Number(b.dataset.i), Number(b.dataset.n)); });
     $("#next").onclick = () => this._shiftWeek(1);
     $("#fill").onclick = () => this._autoFill();
