@@ -14,7 +14,7 @@
  * ai_fallback_entity: ai_task.xxx     # tweede AI-taak (ander model) als reserve (optioneel)
  */
 
-const MP_VERSION = "2.4.0";
+const MP_VERSION = "2.5.0";
 
 /* ---------- Afdelingen (volgorde ± Colruyt) ---------- */
 const CATS = [
@@ -223,6 +223,16 @@ function setCustomRecipes(list) {
   RECIPES = BUILTIN_RECIPES.concat(extra);
 }
 
+const PREFS_TITLE = "⚙ Voorkeuren maaltijdplanner";
+
+// bevat het recept een ingrediënt (of naam) dat we liever niet eten?
+function avoidHits(r, avoid) {
+  if (!avoid || !avoid.length) return [];
+  const words = avoid.map(norm).filter(Boolean);
+  const names = [norm(r.n), ...Object.keys(r.i).map((k) => norm(ING[k]?.n || k))];
+  return words.filter((w) => names.some((n) => (" " + n + " ").includes(" " + w + " ") || n.startsWith(w + " ") || n === w || n.includes(w)));
+}
+
 function findRecipeByName(t) {
   const q = norm(String(t).replace(/\s*\(lang\)\s*$/, ""));
   return RECIPES.find((r) => norm(r.n) === q) || null;
@@ -296,7 +306,8 @@ function perishables(r) {
 function mainProtein(r) {
   return Object.keys(r.i).find((k) => ING[k]?.c === "vlees") || "";
 }
-function autoFill(days, prevWeekIds = [], everUsed = new Set()) {
+function autoFill(days, prevWeekIds = [], everUsed = new Set(), opts = {}) {
+  const ratings = opts.ratings || {}, avoid = opts.avoid || [];
   // days: array(7) of {recipe|null, locked:boolean, skip:boolean}
   const out = days.map((d) => ({ ...d }));
   const used = new Set(out.filter((d) => d.recipe).map((d) => d.recipe));
@@ -312,12 +323,17 @@ function autoFill(days, prevWeekIds = [], everUsed = new Set()) {
       let s = Math.random() * 1.5;
       s += perishables(r).filter((k) => weekIngs.has(k)).length * 1.2; // minder restjes
       if (r.eigen) s += 1.5;
+      // beoordeling: 5 sterren = veel vaker, 1-2 sterren = zelden
+      const rt = ratings[r.id];
+      if (rt) s += rt.avg >= 2.5 ? (rt.avg - 3) * 1.2 : -6;
+      // liever niet
+      if (avoidHits(r, avoid).length) s -= 12;
       if (r.custom && !everUsed.has(r.id)) {
         // nieuwe recepten af en toe voorrang geven, max 2 per week
         const newInWeek = out.filter((d) => d.recipe && d.recipe.startsWith("c-") && !everUsed.has(d.recipe)).length;
         s += newInWeek >= 2 ? -5 : 1.2;
       }
-      if (prevWeekIds.includes(r.id)) s -= 2;
+      if (prevWeekIds.includes(r.id)) s -= 3.5; // niet elke week hetzelfde
       if (weekend && r.lang) s += 2;
       if (!weekend && r.tijd > 90) s -= 4;
       const mp = mainProtein(r);
@@ -354,6 +370,57 @@ class MaaltijdplannerCard extends HTMLElement {
     this._recipesLoaded = false;
     this._draft = {};   // getypte tekst per dag (nog niet bevestigd)
     this._aiBusy = {};  // dag-index -> AI is bezig
+    this._prefs = { avoid: [], wensen: "" };
+    this._prefsUid = null;
+    this._showPrefs = false;
+  }
+
+  async _savePrefs() {
+    const ent = this._config.recipe_entity;
+    if (!ent || !this._hass.states[ent]) { this._msg = "Stel recipe_entity in om voorkeuren te bewaren."; return this._render(); }
+    const description = JSON.stringify({ type: "prefs", avoid: this._prefs.avoid, wensen: this._prefs.wensen });
+    this._savingRecipe = true;
+    try {
+      if (this._prefsUid) {
+        await this._hass.callService("todo", "update_item", { item: this._prefsUid, description }, { entity_id: ent });
+      } else {
+        await this._hass.callService("todo", "add_item", { item: PREFS_TITLE, description }, { entity_id: ent });
+        const items = await this._fetchItems(ent);
+        this._prefsUid = (items.find((x) => x.summary === PREFS_TITLE) || {}).uid || null;
+      }
+    } catch (e) { this._msg = "Voorkeuren bewaren mislukt: " + (e.message || e); }
+    this._savingRecipe = false;
+    this._render();
+  }
+
+  // gemiddelde beoordeling per gerecht uit de hele weekmenu-geschiedenis
+  _ratings() {
+    const acc = {};
+    for (const x of this._items) {
+      const p = this._parse(x);
+      if (!p || !p.recipe || !p.rating) continue;
+      (acc[p.recipe] = acc[p.recipe] || []).push(p.rating);
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(acc)) out[k] = { avg: v.reduce((a, b) => a + b, 0) / v.length, n: v.length };
+    return out;
+  }
+
+  async _rate(i, n) {
+    const d = this._days[i];
+    const date = iso(addDays(this._week, i));
+    const it = this._items.find((x) => x.due === date && this._parse(x));
+    if (!it) return;
+    const rating = d.rating === n ? 0 : n; // nogmaals klikken = wissen
+    d.rating = rating;
+    this._render();
+    const parts = String(it.description).split("|");
+    while (parts.length < 6) parts.push("");
+    parts[5] = rating ? String(rating) : "";
+    try {
+      await this._hass.callService("todo", "update_item", { item: it.uid, description: parts.join("|") }, { entity_id: this._config.menu_entity });
+      it.description = parts.join("|");
+    } catch (e) { this._msg = "Beoordelen mislukt: " + (e.message || e); this._render(); }
   }
 
   static getStubConfig() {
@@ -406,6 +473,9 @@ class MaaltijdplannerCard extends HTMLElement {
     try {
       const items = await this._fetchItems(this._config.recipe_entity);
       setCustomRecipes(items.map(recipeFromItem));
+      const pi = items.find((x) => x.summary === PREFS_TITLE);
+      this._prefsUid = pi ? pi.uid : null;
+      if (pi) { try { const j = JSON.parse(pi.description || "{}"); this._prefs = { avoid: j.avoid || [], wensen: j.wensen || "" }; } catch (e) {} }
     } catch (e) { /* lijst niet beschikbaar */ }
     this._recipesLoaded = true;
     this._render();
@@ -427,7 +497,9 @@ Regels:
 - Gebruik waar mogelijk exact deze namen en eenheden: ${known}.
 - tijd = totale bereidingstijd in minuten. n = korte Nederlandse naam van het gerecht.
 - Nooit champignons of andere paddenstoelen: laat ze weg of vervang ze.
-- bron en url alleen invullen als je het recept echt op die pagina gevonden hebt, anders leeg laten.`;
+- bron en url alleen invullen als je het recept echt op die pagina gevonden hebt, anders leeg laten.${this._prefs.avoid.length ? `
+- Deze ingrediënten eten we liever niet, laat ze weg of vervang ze: ${this._prefs.avoid.join(", ")}.` : ""}${this._prefs.wensen ? `
+- Onze wensen: ${this._prefs.wensen}` : ""}`;
   }
 
   // AI-aanroep met automatisch opnieuw proberen en terugvallen op een tweede AI-entiteit
@@ -498,12 +570,12 @@ Regels:
     const r = findRecipeByName(text);
     if (r) {
       if (r.id === d.recipe && !d.skip) return this._render();
-      d.skip = false; d.recipe = r.id; d.text = null;
+      d.skip = false; d.recipe = r.id; d.text = null; d.rating = 0;
     } else {
       // nieuw gerecht: eerst enkel plannen, recept zoeken gebeurt via de knop Boodschappenlijst
       if (text.length < 3) { this._msg = "Te kort, typ de naam van het gerecht."; return this._render(); }
       if (!d.recipe && d.text === text) return this._render();
-      d.skip = false; d.recipe = null; d.text = text;
+      d.skip = false; d.recipe = null; d.text = text; d.rating = 0;
     }
     d.persons = d.persons || this._dp();
     return this._saveDay(i);
@@ -583,8 +655,8 @@ Regels:
 
   _parse(item) {
     if (!item.description || !item.description.startsWith(MENU_TAG + "|")) return null;
-    const [, recipe, persons, skip, text] = item.description.split("|");
-    return { recipe: recipe || null, persons: Number(persons) || this._dp(), skip: skip === "skip", text: (!recipe && text) ? text : null };
+    const [, recipe, persons, skip, text, rating] = item.description.split("|");
+    return { recipe: recipe || null, persons: Number(persons) || this._dp(), skip: skip === "skip", text: (!recipe && text) ? text : null, rating: Number(rating) || 0 };
   }
 
   _fillWeekFromItems() {
@@ -658,7 +730,7 @@ Regels:
         await this._hass.callService("todo", "add_item", {
           item: this._summaryFor(week, i, { ...d, persons }),
           due_date: date,
-          description: `${MENU_TAG}|${d.recipe || ""}|${persons}|${d.skip ? "skip" : ""}|${!d.recipe && d.text ? String(d.text).replace(/\|/g, "/") : ""}`,
+          description: `${MENU_TAG}|${d.recipe || ""}|${persons}|${d.skip ? "skip" : ""}|${!d.recipe && d.text ? String(d.text).replace(/\|/g, "/") : ""}|${d.rating && d.recipe ? d.rating : ""}`,
         }, { entity_id: ent });
       }
       this._items = await this._fetchItems(ent);
@@ -683,7 +755,7 @@ Regels:
       .map((x) => this._parse(x).recipe);
     const before = this._days.map((d) => d.recipe);
     const everUsed = new Set(this._items.map((x) => this._parse(x)?.recipe).filter(Boolean));
-    const filled = autoFill(this._days, prevIds, everUsed);
+    const filled = autoFill(this._days, prevIds, everUsed, { ratings: this._ratings(), avoid: this._prefs.avoid });
     this._filling = true;
     this._msg = "Lege dagen worden ingevuld…";
     this._render();
@@ -766,9 +838,12 @@ Regels:
       ? { i: Number(ae.dataset.i), a: ae.selectionStart, b: ae.selectionEnd } : null;
     const everUsed = new Set(this._items.map((x) => this._parse(x)?.recipe).filter(Boolean));
     const sorted = RECIPES.slice().sort((a, b) => (b.eigen ? 1 : 0) - (a.eigen ? 1 : 0) || a.n.localeCompare(b.n, "nl"));
+    const rts = this._ratings();
     const datalist = `<datalist id="mp-recepten"><option value="Niet thuis">geen avondeten thuis</option>${sorted.map((r) => {
       const tag = r.eigen ? "ons gerecht" : r.custom ? `${everUsed.has(r.id) ? "" : "nieuw · "}${r.bron || "eigen recept"}` : "suggestie";
-      return `<option value="${esc(r.n)}">${esc(tag + (r.tijd >= 90 ? " · lang" : ""))}</option>`;
+      const rt = rts[r.id] ? `★${rts[r.id].avg.toFixed(1).replace(".", ",")} · ` : "";
+      const av = avoidHits(r, this._prefs.avoid).length ? " · bevat " + avoidHits(r, this._prefs.avoid).join(", ") : "";
+      return `<option value="${esc(r.n)}">${esc(rt + tag + (r.tijd >= 90 ? " · lang" : "") + av)}</option>`;
     }).join("")}</datalist>`;
     const rows = this._days.map((d, i) => {
       const date = addDays(this._week, i);
@@ -779,17 +854,22 @@ Regels:
       const r = d.recipe ? RECIPES.find((x) => x.id === d.recipe) : null;
       const busy = this._aiBusy[i];
       const val = busy ? busy : (i in this._draft) ? this._draft[i] : d.skip ? "Niet thuis" : r ? r.n : (d.text || d.label || "");
+      const past = iso(date) < today || (iso(date) === today && new Date().getHours() >= 18);
+      const showStars = past && r && !busy;
+      const stars = showStars ? `<div class="stars" title="Hoe goed was het?">${[1, 2, 3, 4, 5].map((n) => `<button class="st ${n <= (d.rating || 0) ? "on" : ""}" data-i="${i}" data-n="${n}" aria-label="${n} sterren">★</button>`).join("")}</div>` : "";
+      const warn = r && !d.skip ? avoidHits(r, this._prefs.avoid) : [];
       const link = !r ? "" : r.url
         ? `<a class="lnk" href="${esc(r.url)}" target="_blank" rel="noopener" title="Recept openen${r.bron ? " (" + esc(r.bron) + ")" : ""}">Recept ↗</a>`
         : `<a class="lnk zoek" href="https://www.google.com/search?q=${encodeURIComponent(r.n.replace(/\s*\(.*?\)/g, "") + " recept dagelijkse kost")}" target="_blank" rel="noopener" title="Recept zoeken op het web">Zoek ↗</a>`;
       return `<div class="row ${isToday ? "today" : ""}">
         <div class="day"><b>${DAYS[i]}</b><span>${date.getDate()} ${MONTHS[date.getMonth()]}</span></div>
         <div class="recw ${busy ? "ai" : ""} ${pend && !busy ? "pend" : ""}"><input data-i="${i}" class="rec" list="mp-recepten" autocomplete="off" enterkeyhint="done" placeholder="Typ een gerecht of plak een link…" value="${esc(val)}" ${this._busy || busy ? "disabled" : ""}>${busy ? `<span class="spin" title="AI zoekt het recept"></span>` : pend ? `<span class="new" title="Nieuw gerecht: het recept wordt gezocht als je op Boodschappenlijst klikt">nieuw</span>` : link}</div>
-        <div class="pers ${active ? "" : "dim"}">
+        ${showStars ? stars : `<div class="pers ${active ? "" : "dim"}">
           <button data-i="${i}" data-d="-1" class="pb" ${!active || p <= 1 || this._busy ? "disabled" : ""}>−</button>
           <span>${p}<small>p</small></span>
           <button data-i="${i}" data-d="1" class="pb" ${!active || this._busy ? "disabled" : ""}>+</button>
-        </div>
+        </div>`}
+        ${warn.length ? `<div class="warn">Bevat ${esc(warn.join(", "))}, wat jullie liever niet eten</div>` : ""}
       </div>`;
     }).join("");
 
@@ -839,6 +919,19 @@ Regels:
         .recw.ai input { opacity:.6; font-style:italic; }
         .recw.pend input { border-style:dashed; border-color:var(--warning-color,#ffa600); }
         .new { font-size:.72em; padding:2px 7px; border-radius:10px; background:color-mix(in srgb, var(--warning-color,#ffa600) 22%, transparent); color:var(--warning-color,#ffa600); white-space:nowrap; flex:none; }
+        .nav button.act { background:var(--primary-color,#03a9f4); color:var(--text-primary-color,#fff); border-color:transparent; }
+        .stars { display:flex; gap:0; }
+        .st { background:none; border:none; cursor:pointer; font-size:1.25em; padding:0 2px; color:var(--disabled-text-color,#999); opacity:.45; line-height:1; }
+        .st.on { color:#ffb300; opacity:1; }
+        .warn { grid-column: 2 / -1; font-size:.78em; color:var(--warning-color,#ffa600); margin-top:-2px; }
+        .prefs { border:1px solid var(--divider-color,#ddd); border-radius:12px; padding:10px 12px; margin-bottom:12px; display:flex; flex-direction:column; gap:6px; }
+        .prefs label { font-size:.88em; font-weight:500; }
+        .prefs label small, .small { font-weight:400; color:var(--secondary-text-color); font-size:.85em; }
+        .chips { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+        .chip { display:inline-flex; align-items:center; gap:4px; padding:3px 4px 3px 10px; border-radius:14px; background:color-mix(in srgb, var(--warning-color,#ffa600) 20%, transparent); font-size:.88em; }
+        .chip .rm { background:none; border:none; cursor:pointer; color:inherit; font-size:1.05em; padding:0 4px; }
+        .chips input, .prefs textarea { flex:1; min-width:160px; padding:6px 8px; border-radius:8px; border:1px solid var(--divider-color,#ccc); background:var(--card-background-color,#fff); color:var(--primary-text-color,#212121); font:inherit; font-size:.9em; }
+        .prefs textarea { resize:vertical; }
         .lnk { text-decoration:none; color:var(--primary-color,#03a9f4); font-size:.82em; padding:3px 8px; border:1px solid currentColor; border-radius:12px; white-space:nowrap; flex:none; }
         .lnk.zoek { color:var(--secondary-text-color); }
         .spin { width:16px; height:16px; border-radius:50%; border:2px solid var(--divider-color,#ccc); border-top-color:var(--primary-color,#03a9f4); animation:mpspin 0.8s linear infinite; flex:none; }
@@ -871,8 +964,15 @@ Regels:
         <div class="card">
           <div class="head">
             <h2>${this._config?.title || "Weekmenu"}</h2>
-            <div class="nav"><button id="prev" aria-label="Vorige week">‹</button><span>${this._weekLabel()}</span><button id="next" aria-label="Volgende week">›</button></div>
+            <div class="nav"><button id="prefs" class="${this._showPrefs ? "act" : ""}" aria-label="Voorkeuren" title="Voorkeuren">⚙</button><button id="prev" aria-label="Vorige week">‹</button><span>${this._weekLabel()}</span><button id="next" aria-label="Volgende week">›</button></div>
           </div>
+          ${this._showPrefs ? `<div class="prefs">
+            <label>Liever niet <small>(ingrediënten die zelden voorgesteld worden en die de AI vermijdt)</small></label>
+            <div class="chips">${this._prefs.avoid.map((a, k) => `<span class="chip">${esc(a)}<button data-k="${k}" class="rm" aria-label="Verwijder">×</button></span>`).join("")}<input id="avoidIn" placeholder="bv. prei, Enter om toe te voegen"></div>
+            <label>Wensen voor nieuwe recepten <small>(gaat mee naar de AI)</small></label>
+            <textarea id="wensen" rows="2" placeholder="bv. niet te pikant, veel groenten, op weekdagen snel klaar">${esc(this._prefs.wensen)}</textarea>
+            <p class="muted small">Geef na het eten sterren aan een gerecht: hoe beter de score, hoe vaker het voorgesteld wordt. Nieuwe recepten komen er af en toe tussen.</p>
+          </div>` : ""}
           ${datalist}
           ${this._loaded ? rows : `<p class="muted">${this._msg || "Laden…"}</p>`}
           <div class="actions">
@@ -886,6 +986,20 @@ Regels:
 
     const $ = (s) => this.shadowRoot.querySelector(s);
     $("#prev").onclick = () => this._shiftWeek(-1);
+    $("#prefs").onclick = () => { this._showPrefs = !this._showPrefs; this._render(); };
+    const ai = $("#avoidIn");
+    if (ai) ai.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== ",") return;
+      e.preventDefault();
+      const vals = ai.value.split(",").map((x) => x.trim().toLowerCase()).filter((x) => x && !this._prefs.avoid.includes(x));
+      if (!vals.length) return;
+      this._prefs.avoid = this._prefs.avoid.concat(vals);
+      this._savePrefs().then(() => { const n = this.shadowRoot.querySelector("#avoidIn"); if (n) n.focus(); });
+    };
+    this.shadowRoot.querySelectorAll(".chip .rm").forEach((b) => { b.onclick = () => { this._prefs.avoid.splice(Number(b.dataset.k), 1); this._savePrefs(); }; });
+    const wt = $("#wensen");
+    if (wt) wt.onchange = () => { this._prefs.wensen = wt.value.trim(); this._savePrefs(); };
+    this.shadowRoot.querySelectorAll("button.st").forEach((b) => { b.onclick = () => this._rate(Number(b.dataset.i), Number(b.dataset.n)); });
     $("#next").onclick = () => this._shiftWeek(1);
     $("#fill").onclick = () => this._autoFill();
     $("#toggle").onclick = async () => {
