@@ -14,7 +14,7 @@
  * ai_fallback_entity: ai_task.xxx     # tweede AI-taak (ander model) als reserve (optioneel)
  */
 
-const MP_VERSION = "2.5.1";
+const MP_VERSION = "2.5.2";
 
 /* ---------- Afdelingen (volgorde ± Colruyt) ---------- */
 const CATS = [
@@ -980,6 +980,7 @@ Regels:
             <label>Wensen voor nieuwe recepten <small>(gaat mee naar de AI)</small></label>
             <textarea id="wensen" rows="2" placeholder="bv. niet te pikant, veel groenten, op weekdagen snel klaar">${esc(this._prefs.wensen)}</textarea>
             <p class="muted small">Geef na het eten sterren aan een gerecht: hoe beter de score, hoe vaker het voorgesteld wordt. Nieuwe recepten komen er af en toe tussen.</p>
+            <p class="muted small">Maaltijdplanner v${MP_VERSION}</p>
           </div>` : ""}
           ${datalist}
           ${this._loaded ? rows : `<p class="muted">${this._msg || "Laden…"}</p>`}
