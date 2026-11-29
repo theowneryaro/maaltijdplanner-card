@@ -14,7 +14,7 @@
  * ai_fallback_entity: ai_task.xxx     # tweede AI-taak (ander model) als reserve (optioneel)
  */
 
-const MP_VERSION = "2.5.0";
+const MP_VERSION = "2.5.1";
 
 /* ---------- Afdelingen (volgorde ± Colruyt) ---------- */
 const CATS = [
@@ -854,8 +854,7 @@ Regels:
       const r = d.recipe ? RECIPES.find((x) => x.id === d.recipe) : null;
       const busy = this._aiBusy[i];
       const val = busy ? busy : (i in this._draft) ? this._draft[i] : d.skip ? "Niet thuis" : r ? r.n : (d.text || d.label || "");
-      const past = iso(date) < today || (iso(date) === today && new Date().getHours() >= 18);
-      const showStars = past && r && !busy;
+      const showStars = !!r && !d.skip && !busy;
       const stars = showStars ? `<div class="stars" title="Hoe goed was het?">${[1, 2, 3, 4, 5].map((n) => `<button class="st ${n <= (d.rating || 0) ? "on" : ""}" data-i="${i}" data-n="${n}" aria-label="${n} sterren">★</button>`).join("")}</div>` : "";
       const warn = r && !d.skip ? avoidHits(r, this._prefs.avoid) : [];
       const link = !r ? "" : r.url
@@ -864,11 +863,12 @@ Regels:
       return `<div class="row ${isToday ? "today" : ""}">
         <div class="day"><b>${DAYS[i]}</b><span>${date.getDate()} ${MONTHS[date.getMonth()]}</span></div>
         <div class="recw ${busy ? "ai" : ""} ${pend && !busy ? "pend" : ""}"><input data-i="${i}" class="rec" list="mp-recepten" autocomplete="off" enterkeyhint="done" placeholder="Typ een gerecht of plak een link…" value="${esc(val)}" ${this._busy || busy ? "disabled" : ""}>${busy ? `<span class="spin" title="AI zoekt het recept"></span>` : pend ? `<span class="new" title="Nieuw gerecht: het recept wordt gezocht als je op Boodschappenlijst klikt">nieuw</span>` : link}</div>
-        ${showStars ? stars : `<div class="pers ${active ? "" : "dim"}">
+        ${showStars ? stars : `<div class="stars"></div>`}
+        <div class="pers ${active ? "" : "dim"}">
           <button data-i="${i}" data-d="-1" class="pb" ${!active || p <= 1 || this._busy ? "disabled" : ""}>−</button>
           <span>${p}<small>p</small></span>
           <button data-i="${i}" data-d="1" class="pb" ${!active || this._busy ? "disabled" : ""}>+</button>
-        </div>`}
+        </div>
         ${warn.length ? `<div class="warn">Bevat ${esc(warn.join(", "))}, wat jullie liever niet eten</div>` : ""}
       </div>`;
     }).join("");
@@ -908,7 +908,7 @@ Regels:
         .head h2 { margin:0; font-size:1.25em; font-weight:500; }
         .nav { display:flex; align-items:center; gap:6px; font-size:.95em; }
         .nav button { background:none; border:1px solid var(--divider-color,#ddd); border-radius:8px; width:30px; height:30px; cursor:pointer; color:var(--primary-text-color); font-size:1.1em; }
-        .row { display:grid; grid-template-columns: 92px 1fr auto; align-items:center; gap:8px; padding:6px 4px; border-bottom:1px solid var(--divider-color,#eee); }
+        .row { display:grid; grid-template-columns: 92px 1fr auto auto; align-items:center; gap:8px; padding:6px 4px; border-bottom:1px solid var(--divider-color,#eee); }
         .row.today { background: color-mix(in srgb, var(--primary-color,#03a9f4) 10%, transparent); border-radius:8px; }
         .day { display:flex; flex-direction:column; line-height:1.15; }
         .day span { font-size:.8em; color:var(--secondary-text-color); }
@@ -923,6 +923,14 @@ Regels:
         .stars { display:flex; gap:0; }
         .st { background:none; border:none; cursor:pointer; font-size:1.25em; padding:0 2px; color:var(--disabled-text-color,#999); opacity:.45; line-height:1; }
         .st.on { color:#ffb300; opacity:1; }
+        @media (max-width: 600px) {
+          .row { grid-template-columns: 74px 1fr auto; grid-template-areas: "day rec rec" "day stars pers" "warn warn warn"; row-gap:4px; }
+          .row .day { grid-area: day; align-self:start; padding-top:6px; font-size:.9em; }
+          .row .recw { grid-area: rec; }
+          .row .stars { grid-area: stars; }
+          .row .pers { grid-area: pers; }
+          .row .warn { grid-area: warn; }
+        }
         .warn { grid-column: 2 / -1; font-size:.78em; color:var(--warning-color,#ffa600); margin-top:-2px; }
         .prefs { border:1px solid var(--divider-color,#ddd); border-radius:12px; padding:10px 12px; margin-bottom:12px; display:flex; flex-direction:column; gap:6px; }
         .prefs label { font-size:.88em; font-weight:500; }
