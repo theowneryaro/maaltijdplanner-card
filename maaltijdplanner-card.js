@@ -12,11 +12,12 @@
  * recipe_entity: todo.recepten        # eigen receptendatabase (optioneel)
  * ai_entity: ai_task.google_ai_task   # AI voor onbekende gerechten (optioneel)
  * ai_fallback_entity: ai_task.xxx     # tweede AI-taak (ander model) als reserve (optioneel)
- * avoid_entity: input_text.maaltijd_liever_niet   # komma-gescheiden (standaard, optioneel)
+ * avoid_list_entity: todo.liever_niet  # lijst met wat iemand niet lust (standaard)
+ * avoid_entity: input_text.maaltijd_liever_niet   # oud alternatief (optioneel)
  * wishes_entity: input_text.maaltijd_wensen       # vrije tekst (standaard, optioneel)
  */
 
-const MP_VERSION = "2.6.0";
+const MP_VERSION = "2.7.0";
 
 /* ---------- Afdelingen (volgorde ± Colruyt) ---------- */
 const CATS = [
@@ -435,13 +436,39 @@ class MaaltijdplannerCard extends HTMLElement {
     this._render();
   }
 
+  _avoidList() { const e = this._config.avoid_list_entity || "todo.liever_niet"; return this._hass && this._hass.states[e] ? e : null; }
+
+  async _loadAvoid() {
+    try {
+      const items = await this._fetchItems(this._avoidList());
+      this._avoidItems = items;
+      this._prefs.avoid = items.map((x) => String(x.summary).trim().toLowerCase()).filter(Boolean);
+    } catch (e) {}
+    if (!(this.shadowRoot.activeElement && this.shadowRoot.activeElement.id === "avoidIn")) this._render();
+  }
+
+  async _addAvoid(text) {
+    const vals = String(text).split(",").map((x) => x.trim().toLowerCase()).filter((x) => x && !this._prefs.avoid.includes(x));
+    if (!vals.length) return;
+    const ent = this._avoidList();
+    if (!ent) { this._msg = "Maak eerst een Local To-do-lijst \"Liever niet\" aan (todo.liever_niet)."; return this._render(); }
+    this._prefs.avoid = this._prefs.avoid.concat(vals);
+    this._msg = `Bewaard: ${vals.join(", ")}. Verwijderen kan in de takenlijst Liever niet.`;
+    this._render();
+    const inp = this.shadowRoot.querySelector("#avoidIn"); if (inp) inp.focus();
+    for (const v of vals) {
+      try { await this._hass.callService("todo", "add_item", { item: v }, { entity_id: ent }); }
+      catch (e) { this._msg = "Bewaren mislukt: " + (e.message || e); this._render(); }
+    }
+  }
+
   _avoidEnt() { const e = this._config.avoid_entity || "input_text.maaltijd_liever_niet"; return this._hass && this._hass.states[e] ? e : null; }
   _wishEnt() { const e = this._config.wishes_entity || "input_text.maaltijd_wensen"; return this._hass && this._hass.states[e] ? e : null; }
 
   // voorkeuren uit de input_text-helpers lezen
   _readPrefEntities() {
     let changed = false;
-    const a = this._avoidEnt(), w = this._wishEnt();
+    const a = this._avoidList() ? null : this._avoidEnt(), w = this._wishEnt();
     if (a) {
       const st = this._hass.states[a].state;
       const v = ["unknown", "unavailable"].includes(st) ? [] : st.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
@@ -474,6 +501,8 @@ class MaaltijdplannerCard extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     if (this._readPrefEntities() && !first && !(this.shadowRoot.activeElement && this.shadowRoot.activeElement.closest && this.shadowRoot.activeElement.closest(".prefs"))) this._render();
+    const al = this._avoidList();
+    if (al && hass.states[al].last_updated !== this._avoidStamp) { this._avoidStamp = hass.states[al].last_updated; this._loadAvoid(); }
     const re = this._config.recipe_entity && hass.states[this._config.recipe_entity];
     const rstamp = re ? re.last_updated : null;
     if (re && rstamp !== this._recipesStamp && !this._savingRecipe) {
@@ -513,7 +542,7 @@ class MaaltijdplannerCard extends HTMLElement {
       setCustomRecipes(items.map(recipeFromItem));
       const pi = items.find((x) => x.summary === PREFS_TITLE);
       this._prefsUid = pi ? pi.uid : null;
-      if (pi) { try { const j = JSON.parse(pi.description || "{}"); if (!this._avoidEnt()) this._prefs.avoid = j.avoid || []; if (!this._wishEnt()) this._prefs.wensen = j.wensen || ""; } catch (e) {} }
+      if (pi) { try { const j = JSON.parse(pi.description || "{}"); if (!this._avoidEnt() && !this._avoidList()) this._prefs.avoid = j.avoid || []; if (!this._wishEnt()) this._prefs.wensen = j.wensen || ""; } catch (e) {} }
     } catch (e) { /* lijst niet beschikbaar */ }
     this._recipesLoaded = true;
     this._render();
@@ -1016,9 +1045,8 @@ Regels:
             <div class="nav"><button id="prefs" class="${this._showPrefs ? "act" : ""}" aria-label="Voorkeuren" title="Voorkeuren">⚙</button><button id="prev" aria-label="Vorige week">‹</button><span>${this._weekLabel()}</span><button id="next" aria-label="Volgende week">›</button></div>
           </div>
           ${this._showPrefs ? `<div class="prefs">
-            <div class="pf"><label for="avoidIn">Liever niet</label><input id="avoidIn" value="${esc(this._prefs.avoid.join(", "))}" placeholder="bv. prei, selder"></div>
-            <div class="pf"><label for="wensen">Wensen</label><input id="wensen" value="${esc(this._prefs.wensen)}" placeholder="bv. niet te pikant, op weekdagen snel klaar"></div>
-            <p class="muted small">${this._avoidEnt() ? `Bewaard in ${this._avoidEnt()}${this._wishEnt() ? " en " + this._wishEnt() : ""}` : "Bewaard in je receptenlijst"} · sterren na het eten sturen de suggesties · v${MP_VERSION}</p>
+            <div class="pf"><label for="avoidIn">Liever niet</label><input id="avoidIn" autocomplete="off" enterkeyhint="done" placeholder="Typ wat iemand niet lust en druk op Enter"></div>
+            <p class="muted small" title="${esc(this._prefs.avoid.join(", "))}">${this._avoidList() ? `${this._prefs.avoid.length} ingrediënt${this._prefs.avoid.length === 1 ? "" : "en"} in de lijst Liever niet (bekijken en verwijderen via Takenlijsten)` : "Maak een Local To-do-lijst \"Liever niet\" aan om dit te bewaren"} · v${MP_VERSION}</p>
           </div>` : ""}
           ${datalist}
           ${this._loaded ? rows : `<p class="muted">${this._msg || "Laden…"}</p>`}
@@ -1034,12 +1062,13 @@ Regels:
     const $ = (s) => this.shadowRoot.querySelector(s);
     $("#prev").onclick = () => this._shiftWeek(-1);
     $("#prefs").onclick = () => { this._showPrefs = !this._showPrefs; this._render(); };
-    const ai = $("#avoidIn"), wt = $("#wensen");
-    for (const [el, kind] of [[ai, "avoid"], [wt, "wensen"]]) {
-      if (!el) continue;
-      el.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); el.blur(); } };
-      el.onchange = () => this._setPref(kind, el.value);
-    }
+    const ai = $("#avoidIn");
+    if (ai) ai.onkeydown = (e) => {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      const v = ai.value; ai.value = "";
+      this._addAvoid(v);
+    };
     this.shadowRoot.querySelectorAll("button.st").forEach((b) => { b.onclick = () => this._rate(Number(b.dataset.i), Number(b.dataset.n)); });
     $("#next").onclick = () => this._shiftWeek(1);
     $("#fill").onclick = () => this._autoFill();
